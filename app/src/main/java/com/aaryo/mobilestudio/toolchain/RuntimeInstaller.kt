@@ -192,7 +192,7 @@ class RuntimeInstaller(private val context: Context) {
         requireAarch64Elf(File(valid, "aapt2"), "sdk/build-tools/<version>/aapt2")
     }
 
-    private fun verifyJava17(java: File) {
+    internal fun verifyJava17(java: File) {
         val releaseFile = File(java.parentFile?.parentFile, "release")
         val releaseText = if (releaseFile.isFile) runCatching { releaseFile.readText() }.getOrDefault("") else ""
         require(releaseText.contains("JAVA_VERSION=\"17", ignoreCase = true) ||
@@ -211,18 +211,42 @@ class RuntimeInstaller(private val context: Context) {
         // "Choose a Bionic-compatible JDK 17 archive", blaming the download for a bug in our own
         // compatibility layer. Probe a second time without the shim before drawing that conclusion.
         val shimmedProbe = runJavaVersion(java, runtimeHome, useShim = true)
-        val probe = if (shimmedProbe.exitCode == 0) shimmedProbe else runJavaVersion(java, runtimeHome, useShim = false)
-        val usedShim = probe === shimmedProbe
-        val process = probe
-
-        val output = process.stdoutText
-        // Accept "17", "17.0.x", and vendor builds such as "17-internal" or "17+35".
-        val hasVersion17 = Regex("version \"17([.\\-+_\"]|$)").containsMatchIn(output) ||
-            output.contains("17.0", true) || releaseText.contains("JAVA_VERSION=\"17", true)
-        val isZeroOrTaggedWarn = process.exitCode == 0 || (hasVersion17 && output.isNotBlank())
-        if (!isZeroOrTaggedWarn || !hasVersion17) {
-            throw IOException(jdkStartupFailureMessage(shimmedProbe, probe, usedShim, output))
+        if (isAcceptableJava17Probe(shimmedProbe, releaseText)) {
+            return
         }
+
+        val unshimmedProbe = runJavaVersion(java, runtimeHome, useShim = false)
+        if (isAcceptableJava17Probe(unshimmedProbe, releaseText)) {
+            if (ErrorDiagnosticsEngine.isLinkerRejection(shimmedProbe.stdoutText) &&
+                shimmedProbe.stdoutText.contains("libtagfix.so", ignoreCase = true)
+            ) {
+                BionicTagFixShim.disableForProcess()
+            }
+            return
+        }
+
+        throw IOException(
+            jdkStartupFailureMessage(
+                shimmedProbe = shimmedProbe,
+                probe = unshimmedProbe,
+                usedShim = false,
+                output = unshimmedProbe.stdoutText
+            )
+        )
+    }
+
+    private fun isAcceptableJava17Probe(probe: Probe, releaseText: String): Boolean {
+        if (probe.timedOut) return false
+        val output = probe.stdoutText
+        // Accept "17", "17.0.x", and vendor builds such as "17-internal" or "17+35".
+        val hasBanner17 = Regex("version \"17([.\\-+_\"]|$)").containsMatchIn(output) ||
+            output.contains("17.0", true) ||
+            output.contains("openjdk 17", true)
+        val hasVersion17 = hasBanner17 ||
+            (probe.exitCode == 0 && (releaseText.contains("JAVA_VERSION=\"17", true) ||
+                releaseText.contains("JAVA_VERSION=17", true)))
+        val isZeroOrTaggedWarn = probe.exitCode == 0 || (hasBanner17 && output.isNotBlank())
+        return isZeroOrTaggedWarn && hasVersion17
     }
 
     /** Runs `java -version` with a fixed environment, optionally without the LD_PRELOAD shim. */
@@ -261,7 +285,58 @@ class RuntimeInstaller(private val context: Context) {
                 e
             )
         }
-        return Probe(process, hsErrDir)
+
+        val captured = StringBuilder()
+        val reader = Thread({
+            runCatching {
+                process.inputStream.bufferedReader().use { br ->
+                    val buf = CharArray(1024)
+                    while (true) {
+                        val n = br.read(buf)
+                        if (n < 0) break
+                        if (captured.length < MAX_PROBE_OUTPUT_CHARS) {
+                            val remaining = MAX_PROBE_OUTPUT_CHARS - captured.length
+                            captured.append(buf, 0, minOf(n, remaining))
+                        }
+                    }
+                }
+            }
+        }, "mobilestudio-jdk-probe").apply { isDaemon = true; start() }
+
+        val exited = try {
+            process.waitFor(PROBE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        } catch (ie: InterruptedException) {
+            Thread.currentThread().interrupt()
+            process.destroyForcibly()
+            runCatching { process.inputStream.close() }
+            reader.interrupt()
+            throw IOException("JDK startup probe ('java -version') was interrupted.", ie)
+        }
+
+        if (!exited) {
+            process.destroy()
+            if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
+            runCatching { process.inputStream.close() }
+            runCatching { reader.join(1_000) }
+            return Probe(
+                exitCode = -1,
+                stdoutText = captured.toString().trim(),
+                timedOut = true,
+                errorDir = hsErrDir
+            )
+        }
+
+        runCatching { reader.join(2_000) }
+        if (reader.isAlive) {
+            runCatching { process.inputStream.close() }
+            runCatching { reader.join(500) }
+        }
+        return Probe(
+            exitCode = process.exitValue(),
+            stdoutText = captured.toString().trim(),
+            timedOut = false,
+            errorDir = hsErrDir
+        )
     }
 
     /**
@@ -270,14 +345,27 @@ class RuntimeInstaller(private val context: Context) {
      * archive: a rejected shim, a SIGSEGV inside a `.so`, or low memory all produced the same text.
      */
     private fun jdkStartupFailureMessage(shimmedProbe: Probe, probe: Probe, usedShim: Boolean, output: String): String {
+        if (probe.timedOut) {
+            return buildString {
+                append("JDK startup validation timed out after $PROBE_TIMEOUT_SECONDS seconds while running 'java -version'.")
+                if (output.isNotBlank()) append(" Output: $output")
+            }
+        }
         val exit = probe.exitCode
         val fatal = ErrorDiagnosticsEngine.collectFatalLogs(listOf(probe.errorDir, context.cacheDir))
         val detail = buildString {
             append("JDK startup validation failed (exit $exit: ${ErrorDiagnosticsEngine.describeExit(exit)}).")
             if (output.isNotBlank()) append(" Output: $output")
             if (!usedShim) {
-                append("\nThe same failure happened with and without the heap-tagging shim (LD_PRELOAD), ")
-                append("so the runtime itself was rejected by this device.")
+                if (ErrorDiagnosticsEngine.isLinkerRejection(shimmedProbe.stdoutText) &&
+                    shimmedProbe.stdoutText.contains("libtagfix.so", ignoreCase = true)
+                ) {
+                    append("\nNote: Android's linker rejected libtagfix.so on the shimmed attempt, ")
+                    append("and retrying without LD_PRELOAD also failed (so the runtime itself failed to boot).")
+                } else {
+                    append("\nThe same failure happened with and without the heap-tagging shim (LD_PRELOAD), ")
+                    append("so the runtime itself was rejected by this device.")
+                }
             }
             if (fatal.isNotBlank()) append("\nJVM fatal log:\n$fatal")
         }
@@ -292,7 +380,7 @@ class RuntimeInstaller(private val context: Context) {
                     "and retry; this is not a download problem.\n$detail"
             exit == 139 || exit == 134 ->
                 "The JDK crashed while starting.\n$detail"
-            else -> "$detail"
+            else -> detail
         }
     }
 
@@ -326,17 +414,19 @@ class RuntimeInstaller(private val context: Context) {
         if (File(root, "cmake").isDirectory) add("CMake and Ninja build tools")
     }
 
-    /** A `java -version` probe plus the directory its crash log would be written to. */
-    private class Probe(val process: Process, val errorDir: File) {
-        val exitCode: Int get() = process.exitValue()
-        val stdoutText: String by lazy {
-            runCatching { process.inputStream.bufferedReader().use { it.readText() } }.getOrDefault("")
-        }
-    }
+    /** Completed `java -version` probe plus the directory its crash log would be written to. */
+    private class Probe(
+        val exitCode: Int,
+        val stdoutText: String,
+        val timedOut: Boolean,
+        val errorDir: File
+    )
 
     companion object {
         private const val MAX_ENTRIES = 100_000
         private const val MAX_EXPANDED_BYTES = 8L * 1024 * 1024 * 1024
         private const val MIN_FREE_SPACE = 512L * 1024 * 1024
+        private const val PROBE_TIMEOUT_SECONDS = 15L
+        private const val MAX_PROBE_OUTPUT_CHARS = 32_768
     }
 }

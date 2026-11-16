@@ -787,5 +787,64 @@ class MobileStudioUnitTest {
             tempProject.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyJava17WaitsForProcessExitAndValidatesOutput() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val staging = File.createTempFile("rt-probe", "dir").apply { delete(); mkdirs() }
+        try {
+            val runtime = File(staging, "runtime").apply { mkdirs() }
+            File(runtime, "release").writeText("JAVA_VERSION=\"17.0.12\"\n")
+            val bin = File(runtime, "bin").apply { mkdirs() }
+            val fakeJava = File(bin, "java")
+            fakeJava.writeText(
+                "#!/bin/bash\n" +
+                    "sleep 0.15\n" +
+                    "echo 'openjdk version \"17.0.12\" 2024-07-16'\n" +
+                    "exit 0\n"
+            )
+            fakeJava.setExecutable(true)
+
+            val installer = com.aaryo.mobilestudio.toolchain.RuntimeInstaller(app)
+            installer.verifyJava17(fakeJava)
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyJava17ReportsProcessFailureWithoutIllegalThreadState() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val staging = File.createTempFile("rt-probe-fail", "dir").apply { delete(); mkdirs() }
+        try {
+            val runtime = File(staging, "runtime").apply { mkdirs() }
+            File(runtime, "release").writeText("JAVA_VERSION=\"17.0.12\"\n")
+            val bin = File(runtime, "bin").apply { mkdirs() }
+            val fakeJava = File(bin, "java")
+            fakeJava.writeText(
+                "#!/bin/bash\n" +
+                    "sleep 0.1\n" +
+                    "echo 'fatal startup failure' >&2\n" +
+                    "exit 1\n"
+            )
+            fakeJava.setExecutable(true)
+
+            val installer = com.aaryo.mobilestudio.toolchain.RuntimeInstaller(app)
+            val err = try {
+                installer.verifyJava17(fakeJava)
+                null
+            } catch (e: Exception) {
+                e
+            }
+            assertNotNull("Expected verifyJava17 to fail on exit code 1", err)
+            val msg = err!!.message.orEmpty()
+            assertFalse("Must never throw 'process hasn't exited': $msg", msg.contains("hasn't exited", ignoreCase = true))
+            assertTrue("Should include exit status diagnostic: $msg", msg.contains("exit 1"))
+            assertTrue("Should include captured output: $msg", msg.contains("fatal startup failure"))
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
 }
+
 

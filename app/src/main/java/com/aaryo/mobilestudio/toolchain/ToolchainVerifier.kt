@@ -49,6 +49,9 @@ class ToolchainVerifier(context: Context) {
 
         val javaFile = java.takeIf { it.isFile } ?: File(root, "runtime/bin/java")
         val javaProbe = probe(javaFile, "-version")
+        if (javaProbe.first == true) {
+            runCatching { AndroidToolchain.jdkVerificationMarker(root).delete() }
+        }
         result("OpenJDK 17 ARM64", javaProbe.first, javaProbe.second)
 
         val gradleLauncher = File(root, "gradle/lib").listFiles()?.firstOrNull {
@@ -164,12 +167,35 @@ class ToolchainVerifier(context: Context) {
                     BionicTagFixShim.applyToEnvironment(root, env)
                 }
                 .start()
-            val output = process.inputStream.bufferedReader().use { it.readText().take(500).trim() }
+            val captured = StringBuilder()
+            val reader = Thread({
+                runCatching {
+                    process.inputStream.bufferedReader().use { br ->
+                        val buf = CharArray(512)
+                        while (true) {
+                            val n = br.read(buf)
+                            if (n < 0) break
+                            if (captured.length < 4_096) {
+                                captured.append(buf, 0, minOf(n, 4_096 - captured.length))
+                            }
+                        }
+                    }
+                }
+            }, "mobilestudio-verify-probe").apply { isDaemon = true; start() }
             val exited = process.waitFor(10, TimeUnit.SECONDS)
             if (!exited) {
-                process.destroyForcibly()
+                process.destroy()
+                if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
+                runCatching { process.inputStream.close() }
+                runCatching { reader.join(500) }
                 false to "timed out after 10 seconds"
             } else {
+                runCatching { reader.join(1_000) }
+                if (reader.isAlive) {
+                    runCatching { process.inputStream.close() }
+                    runCatching { reader.join(500) }
+                }
+                val output = captured.toString().take(500).trim()
                 val code = process.exitValue()
                 val ok = code == 0 || (code == 134 && output.contains("version", true))
                 val hint = when (code) {
