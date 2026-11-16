@@ -710,4 +710,82 @@ class MobileStudioUnitTest {
                 diagnostic.recommendedFix.contains("Memory Tagging", ignoreCase = true)
         )
     }
+
+    // ---------------------------------------------------------------- obra/superpowers
+
+    @Test
+    fun superpowersCatalogContainsAllFourteenCoreSkills() {
+        val skills = com.aaryo.mobilestudio.superpowers.SuperpowersCatalog.bundledSkills
+        assertEquals(14, skills.size)
+        val ids = skills.map { it.id }.toSet()
+        assertEquals(14, ids.size)
+        assertTrue(ids.contains("brainstorming"))
+        assertTrue(ids.contains("writing-plans"))
+        assertTrue(ids.contains("subagent-driven-development"))
+        assertTrue(ids.contains("test-driven-development"))
+        assertTrue(ids.contains("systematic-debugging"))
+        assertTrue(ids.contains("verification-before-completion"))
+        assertTrue(ids.contains("finishing-a-development-branch"))
+        skills.forEach { skill ->
+            assertTrue("Skill ${skill.id} must have an Iron Law", skill.ironLaw.isNotBlank())
+            assertTrue("Skill ${skill.id} must have markdown", skill.markdownContent.contains("name:"))
+        }
+    }
+
+    @Test
+    fun gitHubRepoImporterParsesSlugsAndUrls() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val importer = com.aaryo.mobilestudio.superpowers.GitHubRepoImporter(app, ProjectWorkspace(app))
+
+        val slug = importer.parseRepoInput("obra/superpowers")
+        assertNotNull(slug)
+        assertEquals("obra", slug!!.owner)
+        assertEquals("superpowers", slug.repo)
+
+        val url = importer.parseRepoInput("https://github.com/obra/superpowers/tree/develop")
+        assertNotNull(url)
+        assertEquals("obra", url!!.owner)
+        assertEquals("superpowers", url.repo)
+        assertEquals("develop", url.branch)
+
+        assertEquals(null, importer.parseRepoInput("not a valid repo"))
+    }
+
+    @Test
+    fun superpowersAiEnginePersistsPlansAndCustomSkills() {
+        val tempProject = File.createTempFile("sp-proj", "dir").apply { delete(); mkdirs() }
+        try {
+            val engine = com.aaryo.mobilestudio.superpowers.SuperpowersAiEngine()
+            val planFile = engine.savePlanAsMarkdown(
+                projectDir = tempProject,
+                planTitle = "Offline Cache Plan",
+                tasks = listOf(
+                    com.aaryo.mobilestudio.superpowers.SuperpowerPlanTask(
+                        id = "task-1",
+                        title = "Write failing cache test",
+                        description = "Assert cache miss returns null",
+                        targetFiles = listOf("app/src/test/java/CacheTest.kt"),
+                        verificationCommand = "gradle :app:testDebugUnitTest"
+                    )
+                )
+            )
+            assertTrue(planFile.isFile)
+            assertTrue(planFile.readText().contains("Offline Cache Plan"))
+
+            val skillFile = engine.saveCustomSkill(
+                projectDir = tempProject,
+                skillName = "compose-a11y",
+                markdownContent = "---\nname: compose-a11y\ndescription: Use when building Compose UI\n---\n# Compose A11y"
+            )
+            assertTrue(skillFile.isFile)
+
+            val loadedCustom = com.aaryo.mobilestudio.superpowers.SuperpowersCatalog.loadProjectCustomSkills(tempProject)
+            assertEquals(1, loadedCustom.size)
+            assertEquals("compose-a11y", loadedCustom.first().id)
+            assertTrue(loadedCustom.first().isCustom)
+        } finally {
+            tempProject.deleteRecursively()
+        }
+    }
 }
+

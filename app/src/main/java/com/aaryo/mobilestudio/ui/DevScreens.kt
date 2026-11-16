@@ -329,7 +329,12 @@ private suspend fun runGit(args: List<String>, dir: File?, cacheDir: File, timeo
 }
 
 @Composable
-fun GitScreen(projectDir: File?, onBack: () -> Unit, onBell: () -> Unit) {
+fun GitScreen(
+    projectDir: File?,
+    onBack: () -> Unit,
+    onBell: () -> Unit,
+    onOpenGitHubImporter: () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val cache = context.cacheDir
@@ -383,10 +388,13 @@ fun GitScreen(projectDir: File?, onBack: () -> Unit, onBell: () -> Unit) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Warning, null, tint = Ds.Orange)
                         Spacer(Modifier.width(10.dp))
-                        Text("Git is not installed", color = Ds.OnBg, fontWeight = FontWeight.Bold)
+                        Text("Git binary not installed", color = Ds.OnBg, fontWeight = FontWeight.Bold)
                     }
-                    Text("Android does not ship a git binary. Add a compatible ARM64 git executable to the app PATH to enable these actions.", color = Ds.Muted, fontSize = 12.sp)
+                    Text("Android does not ship a git binary, but you can clone any GitHub repository (such as obra/superpowers) directly via ZIP archive.", color = Ds.Muted, fontSize = 12.sp)
+                    DsButton("Clone GitHub Repo (ZIP)", Icons.Default.Hub, onOpenGitHubImporter)
                 }
+            } else if (available == true) {
+                DsButton("Import GitHub Repo via ZIP", Icons.Default.Hub, onOpenGitHubImporter, primary = false)
             }
             DsCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {

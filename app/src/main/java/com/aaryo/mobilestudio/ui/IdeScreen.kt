@@ -54,7 +54,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
-enum class Screen { HOME, PROJECTS, EDITOR, BUILD, MORE, TOOLCHAINS, TERMINAL, LOGCAT, GIT, PROFILER, SETTINGS, CLOUD }
+enum class Screen { HOME, PROJECTS, EDITOR, BUILD, MORE, TOOLCHAINS, TERMINAL, LOGCAT, GIT, PROFILER, SETTINGS, CLOUD, SUPERPOWERS }
 
 private fun Screen.navTab(): NavTab = when (this) {
     Screen.HOME -> NavTab.HOME
@@ -82,12 +82,21 @@ fun IdeScreen(vm: IdeViewModel) {
     val jdkInstallations by vm.jdkInstallations.collectAsState()
     val activeJdk by vm.activeJdk.collectAsState()
     val compilerMode by vm.compilerMode.collectAsState()
+    val superpowersSkills by vm.superpowersSkills.collectAsState()
+    val superpowersStage by vm.superpowersStage.collectAsState()
+    val superpowersAiState by vm.superpowersAiState.collectAsState()
+    val superpowersPlanTitle by vm.superpowersPlanTitle.collectAsState()
+    val superpowersPlanTasks by vm.superpowersPlanTasks.collectAsState()
+    val superpowersReviewFindings by vm.superpowersReviewFindings.collectAsState()
+    val gitHubImportState by vm.gitHubImportState.collectAsState()
+    val skillsSyncedCount by vm.skillsSyncedCount.collectAsState()
 
     val stack = remember { mutableStateListOf(Screen.HOME) }
     val current = stack.last()
     var showCreate by remember { mutableStateOf(false) }
     var preselected by remember { mutableStateOf<TemplateType?>(null) }
     var showAddMenu by remember { mutableStateOf(false) }
+    var showGitHubImport by remember { mutableStateOf(false) }
     var showNotifications by remember { mutableStateOf(false) }
     var showToolchainPrompt by rememberSaveable { mutableStateOf(!runtime.readyForGradle) }
     val uriHandler = LocalUriHandler.current
@@ -132,11 +141,21 @@ fun IdeScreen(vm: IdeViewModel) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     DsSettingsRow(Icons.Default.AutoAwesome, "New from template", "Compose, Views, C++ or Quick app") { showAddMenu = false; showCreate = true }
+                    DsSettingsRow(Icons.Default.Hub, "Import from GitHub", "Clone obra/superpowers or any owner/repo") { showAddMenu = false; showGitHubImport = true }
                     DsSettingsRow(Icons.Default.FolderOpen, "Import folder", "Copy a project folder into workspace") { showAddMenu = false; folderPicker.launch(null) }
                     DsSettingsRow(Icons.Default.Archive, "Import ZIP", "Extract a .zip project archive") { showAddMenu = false; zipPicker.launch(zipMimeTypes) }
                 }
             },
             confirmButton = { TextButton(onClick = { showAddMenu = false }) { Text("Close", color = Ds.PurpleSoft) } }
+        )
+    }
+    if (showGitHubImport) {
+        GitHubImportDialog(
+            importState = gitHubImportState,
+            onImport = { repo, branch -> vm.importGitHubRepo(repo, branch) },
+            onOpenProject = { dir -> vm.selectProject(dir); goTab(Screen.EDITOR) },
+            onReset = vm::resetGitHubImportState,
+            onDismiss = { showGitHubImport = false }
         )
     }
     if (showNotifications) {
@@ -230,6 +249,7 @@ fun IdeScreen(vm: IdeViewModel) {
                     onShareApk = vm::shareGeneratedApk,
                     onCreateKeystore = vm::createKeystore,
                     onInspectDeps = vm::inspectProjectDependencies,
+                    onDebugWithSuperpowers = { vm.debugBuildFailureWithSuperpowers(); go(Screen.SUPERPOWERS) },
                     compilerMode = compilerMode,
                     onSetCompilerMode = vm::setCompilerMode
                 )
@@ -255,7 +275,12 @@ fun IdeScreen(vm: IdeViewModel) {
                 )
                 Screen.TERMINAL -> TerminalScreen(projectDir = project, onBack = { back() })
                 Screen.LOGCAT -> LogcatScreen(onBack = { back() }, onBell = { showNotifications = true })
-                Screen.GIT -> GitScreen(projectDir = project, onBack = { back() }, onBell = { showNotifications = true })
+                Screen.GIT -> GitScreen(
+                    projectDir = project,
+                    onBack = { back() },
+                    onBell = { showNotifications = true },
+                    onOpenGitHubImporter = { showGitHubImport = true }
+                )
                 Screen.PROFILER -> ProfilerScreen(onBack = { back() }, onBell = { showNotifications = true })
                 Screen.SETTINGS -> SettingsScreen(
                     onBack = { back() },
@@ -263,6 +288,35 @@ fun IdeScreen(vm: IdeViewModel) {
                     onNavigate = { go(it) }
                 )
                 Screen.CLOUD -> CloudProductionScreen(projectDir = project, onBack = { back() })
+                Screen.SUPERPOWERS -> SuperpowersScreen(
+                    project = project,
+                    skills = superpowersSkills,
+                    stage = superpowersStage,
+                    aiState = superpowersAiState,
+                    planTitle = superpowersPlanTitle,
+                    planTasks = superpowersPlanTasks,
+                    reviewFindings = superpowersReviewFindings,
+                    gitHubImportState = gitHubImportState,
+                    syncedCount = skillsSyncedCount,
+                    activeDiagnostic = activeDiagnostic,
+                    onBack = { back() },
+                    onBell = { showNotifications = true },
+                    onSelectStage = vm::selectSuperpowersStage,
+                    onRunSkill = vm::runSuperpowersSkill,
+                    onCancelAi = vm::cancelSuperpowersAi,
+                    onGeneratePlan = vm::generateSuperpowersPlan,
+                    onToggleTask = vm::togglePlanTask,
+                    onAdvanceTddPhase = vm::advanceTaskTddPhase,
+                    onSaveDoc = vm::saveSuperpowersDoc,
+                    onRunCodeReview = vm::runSuperpowersCodeReview,
+                    onDebugBuildFailure = vm::debugBuildFailureWithSuperpowers,
+                    onSyncFromGitHub = vm::syncSuperpowersFromGitHub,
+                    onCreateCustomSkill = vm::createCustomSuperpowerSkill,
+                    onImportGitHubRepo = { repo, branch -> vm.importGitHubRepo(repo, branch) },
+                    onResetGitHubImport = vm::resetGitHubImportState,
+                    onOpenProjectInEditor = { dir -> vm.selectProject(dir); goTab(Screen.EDITOR) },
+                    onRunBuildTask = { task -> vm.runGradleTask(task); goTab(Screen.BUILD) }
+                )
             }
         }
         if (!imeVisible) {
@@ -302,10 +356,10 @@ private fun HomePage(
     val tiles = listOf(
         Tile("Editor", Icons.Default.Speed, Ds.Cyan, Screen.EDITOR),
         Tile("Build", Icons.Default.Extension, Color(0xFF9B6BFF), Screen.BUILD),
+        Tile("Superpowers", Icons.Default.AutoAwesome, Ds.Orange, Screen.SUPERPOWERS),
         Tile("Terminal", Icons.Default.Terminal, Color(0xFFB56CFF), Screen.TERMINAL),
         Tile("SDK", Icons.Default.Android, Color(0xFF3CD9C0), Screen.TOOLCHAINS),
-        Tile("Git", Icons.Default.CallSplit, Color(0xFFFF6B5E), Screen.GIT),
-        Tile("Tools", Icons.Default.Build, Color(0xFF8FA3C8), Screen.MORE)
+        Tile("Git", Icons.Default.CallSplit, Color(0xFFFF6B5E), Screen.GIT)
     )
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         DsTopBar(title = "Mobile Studio X", subtitle = "Android Development Studio", onLeading = onMenu, onBell = onBell)
@@ -565,6 +619,7 @@ private fun BuildPage(
     onShareApk: (File) -> Unit,
     onCreateKeystore: (String, String, String, (Boolean) -> Unit) -> Unit,
     onInspectDeps: () -> Unit,
+    onDebugWithSuperpowers: () -> Unit = {},
     compilerMode: com.aaryo.mobilestudio.toolchain.CompilerMode = com.aaryo.mobilestudio.toolchain.CompilerMode.DIRECT,
     onSetCompilerMode: (com.aaryo.mobilestudio.toolchain.CompilerMode) -> Unit = {}
 ) {
@@ -684,7 +739,8 @@ private fun BuildPage(
                 1 -> BuildDiagnosticsTab(
                     diagnostic = activeDiagnostic,
                     state = state,
-                    onCopyDiagnostic = { text -> clipboard.setText(AnnotatedString(text)) }
+                    onCopyDiagnostic = { text -> clipboard.setText(AnnotatedString(text)) },
+                    onDebugWithSuperpowers = onDebugWithSuperpowers
                 )
                 2 -> BuildSigningTab(
                     keystores = keystores,
@@ -1080,7 +1136,8 @@ private fun BuildDashboardTab(
 private fun BuildDiagnosticsTab(
     diagnostic: BuildDiagnostic?,
     state: BuildState,
-    onCopyDiagnostic: (String) -> Unit
+    onCopyDiagnostic: (String) -> Unit,
+    onDebugWithSuperpowers: () -> Unit = {}
 ) {
     Column(
         Modifier
@@ -1143,8 +1200,14 @@ private fun BuildDiagnosticsTab(
 
             // Copy Report Button
             DsButton(
+                text = "Debug with Superpowers (4-Phase)",
+                icon = Icons.Default.AutoAwesome,
+                onClick = onDebugWithSuperpowers
+            )
+            DsButton(
                 text = "Copy Diagnostic Report",
                 icon = Icons.Default.ContentCopy,
+                primary = false,
                 onClick = {
                     val report = buildString {
                         appendLine("### Mobile Studio X Build Diagnostic")

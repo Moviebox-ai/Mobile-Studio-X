@@ -259,6 +259,7 @@ fun MorePage(onMenu: () -> Unit, onBell: () -> Unit, onNavigate: (Screen) -> Uni
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         DsTopBar(title = "Tools", onLeading = onMenu, onBell = onBell)
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            DsSettingsRow(Icons.Default.AutoAwesome, "Superpowers", "obra/superpowers skills, TDD plans & GitHub") { onNavigate(Screen.SUPERPOWERS) }
             DsSettingsRow(Icons.Default.Memory, "Toolchains", "SDK, NDK, JDK, Gradle") { onNavigate(Screen.TOOLCHAINS) }
             DsSettingsRow(Icons.Default.Terminal, "Terminal", "Run shell commands in your project") { onNavigate(Screen.TERMINAL) }
             DsSettingsRow(Icons.Default.BugReport, "Logcat", "Live device and app logs") { onNavigate(Screen.LOGCAT) }

@@ -94,15 +94,24 @@ class ProjectWorkspace(private val context: Context) {
     suspend fun importZip(uri: Uri): File = withContext(Dispatchers.IO) {
         val document = DocumentFile.fromSingleUri(context, uri)
         val rawName = document?.name?.substringBeforeLast(".zip") ?: "ImportedZipProject"
-        val baseName = safeSegment(rawName)
+        val inputStream = context.contentResolver.openInputStream(uri)
+            ?: throw IOException("Cannot read selected ZIP file.")
+        importZipStream(inputStream, rawName)
+    }
 
+    suspend fun importZipFile(zipFile: File, rawName: String): File = withContext(Dispatchers.IO) {
+        require(zipFile.isFile) { "Archive file does not exist: ${zipFile.name}" }
+        zipFile.inputStream().use { inputStream ->
+            importZipStream(inputStream, rawName)
+        }
+    }
+
+    private suspend fun importZipStream(inputStream: java.io.InputStream, rawName: String): File = withContext(Dispatchers.IO) {
+        val baseName = safeSegment(rawName)
         val staging = File(root, ".import-zip-${System.nanoTime()}").apply { check(mkdirs()) }
         val count = Counter()
 
         try {
-            val inputStream = context.contentResolver.openInputStream(uri)
-                ?: throw IOException("Cannot read selected ZIP file.")
-
             java.util.zip.ZipInputStream(inputStream.buffered()).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {

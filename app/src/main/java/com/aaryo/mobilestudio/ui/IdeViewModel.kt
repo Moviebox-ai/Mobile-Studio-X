@@ -37,8 +37,21 @@ import com.aaryo.mobilestudio.toolchain.DependencyManager
 import com.aaryo.mobilestudio.toolchain.DependencyReport
 import com.aaryo.mobilestudio.toolchain.ErrorDiagnosticsEngine
 import com.aaryo.mobilestudio.toolchain.BuildDiagnostic
+import com.aaryo.mobilestudio.superpowers.GitHubImportState
+import com.aaryo.mobilestudio.superpowers.GitHubRepoImporter
+import com.aaryo.mobilestudio.superpowers.ReviewFinding
+import com.aaryo.mobilestudio.superpowers.SkillCategory
+import com.aaryo.mobilestudio.superpowers.SuperpowerPlanTask
+import com.aaryo.mobilestudio.superpowers.SuperpowerSkill
+import com.aaryo.mobilestudio.superpowers.SuperpowersAiEngine
+import com.aaryo.mobilestudio.superpowers.SuperpowersAiState
+import com.aaryo.mobilestudio.superpowers.SuperpowersCatalog
+import com.aaryo.mobilestudio.superpowers.SuperpowersStage
+import com.aaryo.mobilestudio.superpowers.TddPhase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -60,6 +73,8 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     private val buildInspector = ProjectBuildInspector()
     private val sdkInventory = SdkInventory(File(application.filesDir, "toolchain"))
     private val toolchainVerifier = ToolchainVerifier(application)
+    private val gitHubRepoImporter = GitHubRepoImporter(application, workspace)
+    private val superpowersAiEngine = SuperpowersAiEngine()
 
     val directCompiler = DirectCompilerEngine(application)
     val jdkManager = JdkManager(application)
@@ -68,6 +83,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     val dependencyManager = DependencyManager(File(application.filesDir, "toolchain"))
     val buildHistoryManager = BuildHistoryManager(application)
     private var currentBuildJob: Job? = null
+    private var currentAiJob: Job? = null
 
     private val _compilerMode = MutableStateFlow(CompilerMode.DIRECT)
     val compilerMode: StateFlow<CompilerMode> = _compilerMode
@@ -129,6 +145,37 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _activeJdk = MutableStateFlow<JdkInstallation>(jdkManager.getActiveJdk())
     val activeJdk: StateFlow<JdkInstallation> = _activeJdk
+
+    private val _superpowersSkills = MutableStateFlow(
+        SuperpowersCatalog.mergeWithSyncedAndCustom(
+            SuperpowersCatalog.loadCachedSyncedSkills(application.filesDir),
+            _project.value
+        )
+    )
+    val superpowersSkills: StateFlow<List<SuperpowerSkill>> = _superpowersSkills
+
+    private val _superpowersStage = MutableStateFlow(SuperpowersStage.BRAINSTORMING)
+    val superpowersStage: StateFlow<SuperpowersStage> = _superpowersStage
+
+    private val _superpowersAiState = MutableStateFlow<SuperpowersAiState>(SuperpowersAiState.Idle)
+    val superpowersAiState: StateFlow<SuperpowersAiState> = _superpowersAiState
+
+    private val _superpowersPlanTitle = MutableStateFlow("Implementation Plan")
+    val superpowersPlanTitle: StateFlow<String> = _superpowersPlanTitle
+
+    private val _superpowersPlanTasks = MutableStateFlow<List<SuperpowerPlanTask>>(emptyList())
+    val superpowersPlanTasks: StateFlow<List<SuperpowerPlanTask>> = _superpowersPlanTasks
+
+    private val _superpowersReviewFindings = MutableStateFlow<List<ReviewFinding>>(emptyList())
+    val superpowersReviewFindings: StateFlow<List<ReviewFinding>> = _superpowersReviewFindings
+
+    private val _gitHubImportState = MutableStateFlow<GitHubImportState>(GitHubImportState.Idle)
+    val gitHubImportState: StateFlow<GitHubImportState> = _gitHubImportState
+
+    private val _skillsSyncedCount = MutableStateFlow(
+        SuperpowersCatalog.loadCachedSyncedSkills(application.filesDir).size
+    )
+    val skillsSyncedCount: StateFlow<Int> = _skillsSyncedCount
 
     init {
         startLogCollector()
@@ -219,6 +266,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             _project.value = file
             _activeJdk.value = jdkManager.getActiveJdk(file)
             _dependencyReport.value = runCatching { dependencyManager.inspectProjectDependencies(file) }.getOrNull()
+            refreshSuperpowersSkills(file)
             append("Active project: ${file.name}")
         }
     }
@@ -908,5 +956,260 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun append(line: String) {
         logQueue.trySend(line)
+    }
+
+    /* ────────────────────── SUPERPOWERS & GITHUB IMPORT ────────────────────── */
+
+    fun refreshSuperpowersSkills(projectDir: File? = _project.value) {
+        val synced = SuperpowersCatalog.loadCachedSyncedSkills(getApplication<Application>().filesDir)
+        _skillsSyncedCount.value = synced.size
+        _superpowersSkills.value = SuperpowersCatalog.mergeWithSyncedAndCustom(synced, projectDir)
+    }
+
+    fun selectSuperpowersStage(stage: SuperpowersStage) {
+        _superpowersStage.value = stage
+    }
+
+    fun cancelSuperpowersAi() {
+        currentAiJob?.cancel()
+        currentAiJob = null
+        _superpowersAiState.value = SuperpowersAiState.Idle
+    }
+
+    fun runSuperpowersSkill(skill: SuperpowerSkill, userGoal: String) {
+        if (userGoal.isBlank()) {
+            _superpowersAiState.value = SuperpowersAiState.Error("Enter a goal, feature idea, or diagnostic input first.")
+            return
+        }
+        currentAiJob?.cancel()
+        currentAiJob = viewModelScope.launch {
+            _superpowersAiState.value = SuperpowersAiState.Loading("Running '${skill.name}'...")
+            try {
+                var latest = ""
+                superpowersAiEngine.runSkillStream(
+                    skill = skill,
+                    userGoal = userGoal,
+                    projectDir = _project.value,
+                    recentLogs = _logs.value
+                ).collect { chunk ->
+                    latest = chunk
+                    _superpowersAiState.value = SuperpowersAiState.Streaming(skill.name, chunk)
+                }
+                _superpowersAiState.value = SuperpowersAiState.Success(skill.name, latest)
+                append("SUPERPOWERS: Completed '${skill.name}' (${latest.length} chars).")
+            } catch (e: TimeoutCancellationException) {
+                android.util.Log.e("IdeViewModel", "Superpowers skill timed out", e)
+                _superpowersAiState.value = SuperpowersAiState.Error("Request timed out after 60 seconds. Please retry.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("IdeViewModel", "Superpowers skill failed", e)
+                _superpowersAiState.value = SuperpowersAiState.Error(e.localizedMessage ?: "AI execution failed.")
+            }
+        }
+    }
+
+    fun generateSuperpowersPlan(specOrGoal: String) {
+        if (specOrGoal.isBlank()) {
+            _superpowersAiState.value = SuperpowersAiState.Error("Enter a specification or feature description to generate a TDD plan.")
+            return
+        }
+        currentAiJob?.cancel()
+        currentAiJob = viewModelScope.launch {
+            _superpowersAiState.value = SuperpowersAiState.Loading("Generating granular TDD plan...")
+            try {
+                val (title, tasks) = superpowersAiEngine.generateStructuredPlan(specOrGoal, _project.value)
+                _superpowersPlanTitle.value = title
+                _superpowersPlanTasks.value = tasks
+                val savedFile = _project.value?.let { dir ->
+                    withContext(Dispatchers.IO) {
+                        superpowersAiEngine.savePlanAsMarkdown(dir, title, tasks).also {
+                            workspace.syncProjectToPublicStorage(dir)
+                        }
+                    }
+                }
+                val summary = buildString {
+                    appendLine("# $title")
+                    appendLine("Generated ${tasks.size} bite-sized TDD tasks:")
+                    tasks.forEachIndexed { idx, t ->
+                        appendLine("${idx + 1}. **${t.title}** (`${t.verificationCommand}`)")
+                    }
+                }
+                _superpowersAiState.value = SuperpowersAiState.Success("writing-plans", summary, savedFile)
+                append("SUPERPOWERS: Plan '$title' generated with ${tasks.size} tasks.")
+            } catch (e: TimeoutCancellationException) {
+                android.util.Log.e("IdeViewModel", "Plan generation timed out", e)
+                _superpowersAiState.value = SuperpowersAiState.Error("Plan generation timed out after 60 seconds.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("IdeViewModel", "Plan generation failed", e)
+                _superpowersAiState.value = SuperpowersAiState.Error(e.localizedMessage ?: "Failed to generate plan.")
+            }
+        }
+    }
+
+    fun togglePlanTask(taskId: String) {
+        _superpowersPlanTasks.value = _superpowersPlanTasks.value.map { task ->
+            if (task.id == taskId) {
+                val nowDone = !task.completed
+                task.copy(
+                    completed = nowDone,
+                    tddPhase = if (nowDone) TddPhase.VERIFIED else TddPhase.RED
+                )
+            } else task
+        }
+    }
+
+    fun advanceTaskTddPhase(taskId: String) {
+        _superpowersPlanTasks.value = _superpowersPlanTasks.value.map { task ->
+            if (task.id == taskId) {
+                val next = when (task.tddPhase) {
+                    TddPhase.RED -> TddPhase.GREEN
+                    TddPhase.GREEN -> TddPhase.REFACTOR
+                    TddPhase.REFACTOR -> TddPhase.VERIFIED
+                    TddPhase.VERIFIED -> TddPhase.RED
+                }
+                task.copy(tddPhase = next, completed = next == TddPhase.VERIFIED)
+            } else task
+        }
+    }
+
+    fun saveSuperpowersDoc(subdir: String, slug: String, content: String): File? {
+        val dir = _project.value ?: return null
+        val saved = superpowersAiEngine.saveMarkdownArtifact(dir, subdir, slug, content)
+        viewModelScope.launch(Dispatchers.IO) { runCatching { workspace.syncProjectToPublicStorage(dir) } }
+        append("SUPERPOWERS: Saved ${saved.relativeTo(dir).path}")
+        return saved
+    }
+
+    fun runSuperpowersCodeReview(goalOrSpec: String) {
+        currentAiJob?.cancel()
+        currentAiJob = viewModelScope.launch {
+            _superpowersAiState.value = SuperpowersAiState.Loading("Running 'requesting-code-review' audit...")
+            try {
+                val findings = superpowersAiEngine.runStructuredCodeReview(goalOrSpec, _project.value)
+                _superpowersReviewFindings.value = findings
+                val summary = if (findings.isEmpty()) {
+                    "Code review complete: 0 issues reported."
+                } else {
+                    "Code review complete: ${findings.size} finding(s) categorized (Critical / Important / Minor)."
+                }
+                _superpowersAiState.value = SuperpowersAiState.Success("requesting-code-review", summary)
+                append("SUPERPOWERS: $summary")
+            } catch (e: TimeoutCancellationException) {
+                android.util.Log.e("IdeViewModel", "Code review timed out", e)
+                _superpowersAiState.value = SuperpowersAiState.Error("Code review timed out after 60 seconds.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("IdeViewModel", "Code review failed", e)
+                _superpowersAiState.value = SuperpowersAiState.Error(e.localizedMessage ?: "Code review failed.")
+            }
+        }
+    }
+
+    fun debugBuildFailureWithSuperpowers() {
+        val diagnostic = _activeDiagnostic.value
+        val debugSkill = _superpowersSkills.value.firstOrNull { it.id == "systematic-debugging" }
+            ?: SuperpowersCatalog.bundledSkills.first { it.id == "systematic-debugging" }
+        _superpowersStage.value = SuperpowersStage.VERIFICATION
+        val prompt = buildString {
+            if (diagnostic != null) {
+                appendLine("Build failed with diagnostic category: ${diagnostic.category.displayName}")
+                diagnostic.filePath?.let { appendLine("Location: $it:${diagnostic.lineNumber ?: 0}") }
+                appendLine("Summary: ${diagnostic.summary}")
+                appendLine("Root Cause Clue: ${diagnostic.rootCause}")
+            } else {
+                appendLine("Investigate the latest build/test failure in the build logs.")
+            }
+        }
+        runSuperpowersSkill(debugSkill, prompt)
+    }
+
+    fun syncSuperpowersFromGitHub() {
+        viewModelScope.launch {
+            _superpowersAiState.value = SuperpowersAiState.Loading("Syncing skills from github.com/obra/superpowers...")
+            try {
+                val synced = gitHubRepoImporter.syncSuperpowersSkills()
+                refreshSuperpowersSkills()
+                _superpowersAiState.value = SuperpowersAiState.Success(
+                    "obra/superpowers",
+                    "Synced ${synced.size} SKILL.md definitions directly from github.com/obra/superpowers."
+                )
+                append("SUPERPOWERS: Synced ${synced.size} skill(s) from GitHub obra/superpowers.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("IdeViewModel", "GitHub skill sync failed", e)
+                _superpowersAiState.value = SuperpowersAiState.Error("Skill sync failed: ${e.localizedMessage ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    fun createCustomSuperpowerSkill(name: String, description: String, ironLaw: String, steps: String) {
+        val dir = _project.value ?: run {
+            _superpowersAiState.value = SuperpowersAiState.Error("Open or select a project first to save a project skill.")
+            return
+        }
+        val slug = name.lowercase().replace(Regex("[^a-z0-9-]+"), "-").trim('-').ifBlank { "custom-skill" }
+        val md = buildString {
+            appendLine("---")
+            appendLine("name: $slug")
+            appendLine("description: $description")
+            appendLine("---")
+            appendLine()
+            appendLine("# ${name.trim().ifBlank { slug }}")
+            appendLine()
+            appendLine("## Iron Law")
+            appendLine(ironLaw.ifBlank { "FOLLOW THIS SKILL STRICTLY." })
+            appendLine()
+            appendLine("## Workflow")
+            steps.lines().filter { it.isNotBlank() }.forEachIndexed { i, line ->
+                appendLine("${i + 1}. ${line.trim()}")
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val saved = superpowersAiEngine.saveCustomSkill(dir, slug, md)
+            runCatching { workspace.syncProjectToPublicStorage(dir) }
+            refreshSuperpowersSkills(dir)
+            _superpowersAiState.value = SuperpowersAiState.Success(
+                "writing-skills",
+                "Created custom skill `skills/$slug/SKILL.md`.",
+                saved
+            )
+            append("SUPERPOWERS: Saved custom skill $slug/SKILL.md")
+        }
+    }
+
+    fun importGitHubRepo(
+        repoInput: String,
+        branch: String? = null,
+        onImported: (File) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _gitHubImportState.value = GitHubImportState.Downloading(repoInput.trim(), "Preparing download...", null)
+            try {
+                val (dir, count) = gitHubRepoImporter.importRepository(repoInput, branch) { msg, frac ->
+                    _gitHubImportState.value = GitHubImportState.Downloading(repoInput.trim(), msg, frac)
+                }
+                _project.value = dir
+                refreshProjects()
+                refreshSuperpowersSkills(dir)
+                _gitHubImportState.value = GitHubImportState.Success(repoInput.trim(), dir, count)
+                append("GITHUB IMPORT: Imported '${dir.name}' ($count files).")
+                onImported(dir)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("IdeViewModel", "GitHub import failed", e)
+                _gitHubImportState.value = GitHubImportState.Error(e.localizedMessage ?: "Failed to import repository.")
+                append("GITHUB IMPORT FAILED: ${e.message}")
+            }
+        }
+    }
+
+    fun resetGitHubImportState() {
+        _gitHubImportState.value = GitHubImportState.Idle
     }
 }
